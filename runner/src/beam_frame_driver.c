@@ -341,25 +341,23 @@ static void take_interrupt(uint64_t frame_end, bool nmi) {
   g_cpu.master_cycles += clocks;
   snes_refresh_charge(); /* a refresh point inside the sequence stalls it */
   if (nmi && s_hooks && s_hooks->nmi_taken) s_hooks->nmi_taken();
-  if (nmi) {
-    /* The NMI handler is an ordinary slice from its vector: it stops at the
-     * next refresh point like every other one and goes on in the field's
-     * slices, rather than running whole to its RTI with its refresh charged
-     * afterwards. */
-    const uint64_t refresh = next_refresh_stop(g_cpu.master_cycles);
-    const uint64_t stop = refresh < frame_end ? refresh : frame_end;
-    /* RTI may continue into the main-line code in this same slice. It needs
-     * the same mutable IRQ deadline and last-instruction observer as a slice
-     * entered at the saved cursor. */
-    (void)run_slice_at(vector, stop, stop);
-    return;
-  } else {
-    set_slice_deadline(frame_end, frame_end);
-    (void)interp_bridge_run_interrupt(&g_cpu, vector);
-  }
-  set_slice_deadline(0, 0);
-  snes_refresh_charge();
-  update_resume_pc();
+  /* A handler is an ordinary slice from its vector: it stops at the next
+   * refresh point like every other one and goes on in the field's slices,
+   * rather than running whole to its RTI with its refresh charged afterwards.
+   * The H/V IRQ is no exception, and cannot be: an IRQ does not have to return
+   * to the code it interrupted. Seiken Densetsu 3's IRQ vector is the entry to
+   * its cooperative task switch -- the handler stores the interrupted task's
+   * context and continues in another one with that task's S -- so a "runs to
+   * its own RTI" contract never matched the guest. Held to it, the run
+   * interpreted the task it switched into (2M steps, ending on the other
+   * task's stack) until the step cap cut it off, and the field went on from a
+   * PC that belonged to neither task. */
+  const uint64_t refresh = next_refresh_stop(g_cpu.master_cycles);
+  const uint64_t stop = refresh < frame_end ? refresh : frame_end;
+  /* RTI may continue into the main-line code in this same slice. It needs the
+   * same mutable IRQ deadline and last-instruction observer as a slice entered
+   * at the saved cursor. */
+  (void)run_slice_at(vector, stop, stop);
 }
 
 static void take_nmi(uint64_t frame_end) {

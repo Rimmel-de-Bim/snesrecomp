@@ -60,10 +60,19 @@ void interp_bridge_irq_poll_reset(void) { s_poll_cycles = UINT64_MAX; }
 static uint64_t s_bridge_deadline;
 static uint32_t s_pc;
 static int s_insns;
+/* Records an IRQ handler entry (defined with the handler below). */
+static void entry_record(CpuState *cpu);
 void interp_bridge_set_master_deadline(uint64_t master_clock) { s_bridge_deadline = master_clock; }
 void interp_bridge_set_irq_deadline(uint64_t (*hook)(void)) { (void)hook; }
 int interp_bridge_run_until_quiescent(CpuState *cpu, uint32_t entry_pc24) {
-  if (entry_pc24 == 0) return 0;
+  if (entry_pc24 == 0) {
+    /* The IRQ vector (this harness's ROM reads 0). The driver delivers an
+     * interrupt as an ordinary slice from its vector, so this is the handler's
+     * entry: record where and when it was entered, then acknowledge as its RTI
+     * does. */
+    entry_record(cpu);
+    return 0;
+  }
   s_pc = entry_pc24;
   do {
     if (g_interp_bridge_pc_hook) g_interp_bridge_pc_hook(s_pc, 1, 1);
@@ -81,8 +90,7 @@ static uint64_t s_irq_master, s_irq_cycles;
 static uint32_t s_irq_resume;
 static uint16_t s_irq_s;
 static int s_irqs, s_irq_insns;
-int interp_bridge_run_interrupt(CpuState *cpu, uint32_t entry_pc24) {
-  (void)entry_pc24;
+static void entry_record(CpuState *cpu) {
   s_irqs++;
   s_irq_master = cpu->master_cycles;
   s_irq_cycles = cpu->cycles;
@@ -91,6 +99,11 @@ int interp_bridge_run_interrupt(CpuState *cpu, uint32_t entry_pc24) {
   s_irq_insns = s_insns;
   g_snes->inIrq = false;
   cpu->_flag_I = 0;   /* its RTI */
+}
+/* The plain driver's interrupt run (not the exact path these tests exercise). */
+int interp_bridge_run_interrupt(CpuState *cpu, uint32_t entry_pc24) {
+  (void)entry_pc24;
+  entry_record(cpu);
   return 0;
 }
 uint32_t interp_bridge_lle_resume_pc(void) { return s_pc; }
