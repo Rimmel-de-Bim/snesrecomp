@@ -89,6 +89,25 @@ def plan(insn, lines, cpu_cycles, *, live_operand=False):
     return " + ".join(costs), paced, []
 
 
+def _pointer_bus_bytes(insn):
+    """Data bus bytes of a supported pointer-mode instruction, else None.
+
+    Same conservative mnemonic set as the instruction-paced recipe
+    (region_pointers.NAMES): the architectural pointer fetch (2 bytes, 3 for
+    the long [dp] modes) plus the data width. plan_block's emitted-line
+    bus-count check then refuses lowerings that fetch the pointer more than
+    once (the current [dp],Y lowering duplicates the fetch expression in the
+    bank and address arguments) or split word accesses, so only exactly
+    modeled shapes are paced.
+    """
+    from v2.region_pointers import NAMES
+    if insn.mnem not in NAMES:
+        return None
+    pointer = 3 if insn.mode in {d.INDIR_L, d.INDIR_LY} else 2
+    width = 1 if insn.m_flag else 2
+    return pointer + width
+
+
  # ── Whole-block pacing for ordinary AOT functions ────────────────────────
 #
 # Coverage counters (regen-time visibility; read via pace_stats_report()).
@@ -130,7 +149,13 @@ def plan_block(entries, block_cyc_const):
       - internal cycles: static (cyc − fetch − data) × 6, precharged;
       - runtime modifiers (D.l / page-cross / branch-taken): the interpreter
         counts each as an internal cycle (interp816.c idle), so their master
-        charge becomes a flat 6; their bus +1 charges stay untouched.
+        charge becomes a flat 6; their bus +1 charges stay untouched;
+      - pointer modes ((dp), (dp,X), (dp),Y, [dp], [dp],Y, (d,S),Y) for the
+        region_pointers mnemonic set: the pointer fetch and the data access
+        are both rewritten to the paced accessors (charged at the live
+        address), with bus bytes = pointer fetch + data width. Lowerings
+        that fetch the pointer more than once or split word accesses fail
+        the bus-count check and keep the flat charge.
     """
     from v2.region_pointers import MODES as _POINTER_MODES
     precharges = []
@@ -144,12 +169,15 @@ def plan_block(entries, block_cyc_const):
             _pace_stat("live-or-dispatch")
             return None
         if getattr(insn, "mode", None) in _POINTER_MODES:
-            _pace_stat("pointer-mode")
-            return None
-        count = data_bytes(insn)
-        if count is None:
-            _pace_stat("unsupported-insn")
-            return None
+            count = _pointer_bus_bytes(insn)
+            if count is None:
+                _pace_stat("pointer-mode-unsupported")
+                return None
+        else:
+            count = data_bytes(insn)
+            if count is None:
+                _pace_stat("unsupported-insn")
+                return None
         if cyc is None:
             _pace_stat("no-cycle-const")
             return None
