@@ -41,7 +41,7 @@ from v2.naming import (  # noqa: E402
     variant_suffix as _variant_suffix,
 )
 from snes_cycles import (  # noqa: E402
-    block_static_cycles, instr_runtime_charges,
+    block_static_cycles, instr_runtime_charges, instr_static_cycles,
 )
 from snes65816 import (  # noqa: E402
     ABS_X as _MODE_ABS_X, ABS_Y as _MODE_ABS_Y, IMM as _MODE_IMM,
@@ -244,6 +244,23 @@ def _block_cycle_const(pairs) -> int:
         return 0
     const, _dynamics = block_static_cycles(items)
     return const + folded_taken
+
+
+def _insn_cycle_const(insn):
+    """Static gen-time cycle cost of ONE instruction (None if unmodeled).
+
+    Per-instruction split of _block_cycle_const, same cost model and the
+    same constant-folded-taken-branch adjustment, so the per-insn values
+    always sum to the block constant (plan_block re-verifies the sum).
+    """
+    op = getattr(insn, 'opcode', None)
+    if op is None:
+        return None
+    c = instr_static_cycles(op, getattr(insn, 'm_flag', 1),
+                            getattr(insn, 'x_flag', 1))
+    if getattr(insn, 'const_z_fold_taken', False):
+        c += instr_runtime_charges(op, getattr(insn, 'x_flag', 1)).get('branch', 0)
+    return c
 
 
 def _block_speed(bank: int, pc: int):
@@ -938,6 +955,9 @@ def emit_function(rom: bytes, bank: int, start: int,
 
     # Lower every (insn, key) into its IR ops, in block order.
     block_lines: Dict[DecodeKey, List[str]] = {}
+    # Per-block per-insn emitted-line spans (start offsets into block_lines[key]
+    # plus skip flags) for whole-block master pacing (region_pacing.plan_block).
+    block_pace_spans: Dict[DecodeKey, Tuple[List[int], List[bool]]] = {}
     block_order: List[DecodeKey] = []
 
     # Emit blocks in a stable order: entry first, then DFS over successors.
@@ -1721,7 +1741,15 @@ def emit_function(rom: bytes, bank: int, start: int,
                   f'inject_before={nlr_inject_before_idx} after_loop={nlr_inject_after_loop} '
                   f'skip_emit_idx={sorted(skip_emit_idx)}',
                   file=_sys.stderr, flush=True)
+        # Per-insn emitted-line span starts for whole-block master pacing
+        # (region_pacing.plan_block). Span ii runs from pace_starts[ii] to
+        # pace_starts[ii+1] (the last span also covers the post-loop block
+        # terminator lines, which carry no bus accesses or master charges).
+        pace_starts: List[int] = []
+        pace_skipped: List[bool] = []
         for ii, (di_insn, ir_ops) in enumerate(pairs):
+            pace_starts.append(len(lines))
+            pace_skipped.append(ii in skip_emit_idx)
             # NLR: inject _pending_skip setter + diagnostics RIGHT BEFORE
             # the terminator insn. This ensures any preceding setup ops
             # have already emitted, and the upcoming Goto/Return picks up
@@ -2284,6 +2312,7 @@ def emit_function(rom: bytes, bank: int, start: int,
                     f"0x{fall_pc24:06x}u, _entry_s, _hrv, false); "
                     f"/* truncated (no successor): interpret continuation, balanced */")
         block_lines[key] = lines
+        block_pace_spans[key] = (pace_starts, pace_skipped)
 
     # Compose the function source with labels per block.
     src: List[str] = []
@@ -2507,6 +2536,7 @@ def emit_function(rom: bytes, bank: int, start: int,
         # code-region speed) into cpu->master_cycles, which paces the SPC700.
         _cyc_const = _block_cycle_const(block_per_insn_ir.get(key, []))
         _paced_plan = None
+        _block_plan = None
         if region_paced:
             from v2.region_pacing import plan, mmio_guard
             _pairs = block_per_insn_ir.get(key, [])
@@ -2535,16 +2565,46 @@ def emit_function(rom: bytes, bank: int, start: int,
             # Compiled from here on: reported as the interpreter reports each
             # instruction (the bridge's PC hook).
             src.append(f'    cpu_aot_insn_begin(cpu, 0x{block_pc24 & 0xFFFF:04X}u);')
+        elif _cyc_const:
+            # Whole-block master pacing for ordinary AOT blocks: replace the
+            # flat code-rate master charge with the interpreter's per-access
+            # region-speed model (fetch precharge + paced data accessors +
+            # internal x6; runtime modifiers at the internal rate).
+            # All-or-nothing per block: any unsupported instruction keeps
+            # the flat charge below (region_pacing.plan_block returns None).
+            from v2.region_pacing import plan_block
+            _pairs = block_per_insn_ir.get(key, [])
+            _spans = block_pace_spans.get(key)
+            if _pairs and _spans is not None:
+                _starts, _skipped = _spans
+                if len(_starts) == len(_pairs):
+                    _blines = block_lines[key]
+                    _live_sites = (set(live_operand_sites or ())
+                                   | set(mod_operand_sites or ()))
+                    _entries = []
+                    for _i, (_insn, _ops) in enumerate(_pairs):
+                        _end = (_starts[_i + 1] if _i + 1 < len(_starts)
+                                else len(_blines))
+                        _entries.append((
+                            _insn, _blines[_starts[_i]:_end],
+                            _insn_cycle_const(_insn),
+                            bool((_insn.addr & 0xFFFFFF) in _live_sites),
+                            _skipped[_i]))
+                    _block_plan = plan_block(_entries, _cyc_const)
         if _cyc_const:
             src.append(f'    cpu->cycles += {_cyc_const};')
             _spd_expr, _spd_const = _block_speed(bank, key.pc)
             if _paced_plan is not None:
                 src.append(f'    cpu_add_aot_master_cycles(cpu, {_paced_plan[0]});')
+            elif _block_plan is not None:
+                src.append(f'    cpu_add_aot_master_cycles(cpu, {_block_plan[0]});')
             elif _spd_const is not None:
                 src.append(f'    cpu->master_cycles += {_cyc_const * _spd_const};')
             else:
                 src.append(f'    cpu->master_cycles += {_cyc_const} * {_spd_expr};')
-        for ln in (_paced_plan[1] if _paced_plan is not None else block_lines[key]):
+        for ln in (_paced_plan[1] if _paced_plan is not None
+                   else _block_plan[1] if _block_plan is not None
+                   else block_lines[key]):
             # Inject a stack-auditor pop before any return so the shadow
             # stack stays balanced. An LLE yield unwind is NOT a return: the
             # bounce site resumes the interpreter mid-routine with pushed

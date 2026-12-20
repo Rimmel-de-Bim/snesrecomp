@@ -328,6 +328,12 @@ def emit_bank(rom: bytes, bank: int,
     if alias_entries:
         parts.append("")
 
+    import os as _os
+    if _os.environ.get("SNESRECOMP_PACE_STATS"):
+        from v2.region_pacing import pace_stats_report
+        print(f"[pace] bank ${bank:02X} "
+              f"{pace_stats_report()}", file=sys.stderr, flush=True)
+
     return "\n".join(parts)
 
 
