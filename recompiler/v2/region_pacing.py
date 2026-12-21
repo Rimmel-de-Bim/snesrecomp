@@ -25,13 +25,22 @@ _M = {"LDA", "STA", "ORA", "AND", "EOR", "ADC", "SBC", "CMP", "BIT", "STZ"}
 _X = {"LDX", "LDY", "STX", "STY", "CPX", "CPY"}
 _RMW = {"ASL", "LSR", "ROL", "ROR", "INC", "DEC", "TSB", "TRB"}
 _DIRECT = {d.DP, d.DP_X, d.DP_Y, d.ABS, d.ABS_X, d.ABS_Y, d.LONG, d.LONG_X, d.STK}
-_SPECIAL = {"COP", "BRK", "RTI", "MVN", "MVP", "WAI", "STP", "PEI", "XCE"}
+_SPECIAL = {"COP", "BRK", "WAI", "STP", "PEI", "XCE"}
 _BUS_CALL = re.compile(r"\bcpu_(?:read|write)(8|16)\(")
 
 
 def data_bytes(insn):
     """Known architectural data bytes, or None for conservative fallback."""
     name, mode = insn.mnem, insn.mode
+    if name == "RTI":
+        # Native-mode RTI pulls P, PC and PB (4 stack bytes); the emitter
+        # assumes native mode (e=0) throughout, matching the e_add model.
+        return 4
+    if name in ("MVN", "MVP"):
+        # Block move: the emitted loop's read+write pair (2 bytes); the
+        # opcode/operand fetches are precharged per byte and the per-repeat
+        # charge is handled specially in plan_block.
+        return 2
     if name in _SPECIAL or getattr(insn, "dispatch_entries", None):
         return None
     if name in {"JSR", "JMP"} and mode not in {d.ABS, d.LONG}:
@@ -188,7 +197,12 @@ def plan_block(entries, block_cyc_const):
             return None
         text = "\n".join(lines)
         actual = sum(int(bits) // 8 for bits in _BUS_CALL.findall(text))
-        if actual != count:
+        # Width-2 indexed-indirect accesses emit a bank-carry conditional:
+        # both branches appear as static call sites (read8+read8 plus
+        # read16/write16 = runtime + 2 bytes) while exactly one branch
+        # executes, so the runtime byte count still equals `count`.
+        carry = text.count("== 0xffff")
+        if actual != count and actual != count + 2 * carry:
             _pace_stat("bus-count-mismatch")
             return None
         pc = insn.addr & 0xFFFF
@@ -198,6 +212,19 @@ def plan_block(entries, block_cyc_const):
         if internal:
             precharges.append(str(internal * 6))
         paced = re.sub(r"\bcpu_(read|write)(8|16)\(", r"cpu_\1\2_paced(", text)
+        if insn.mnem in ("MVN", "MVP"):
+            # Block moves re-execute per byte in the interpreter, re-fetching
+            # the 3 opcode/operand bytes each time. The emitted loop transfers
+            # the byte with (now paced) read/write helpers that charge
+            # themselves, so the per-repeat charge covers only the next
+            # byte's fetches and internal cycles; the block precharge above
+            # covered the first byte's.
+            fetch = " + ".join(
+                f"cpu_region_speed(((uint32)cpu->PB << 16) | 0x{(pc + n) & 0xFFFF:04X}u)"
+                for n in range(insn.length))
+            paced = re.sub(r"cpu->master_cycles \+= 7 \* [^;]+;",
+                           f"cpu_add_aot_master_cycles(cpu, {fetch} + {internal * 6});",
+                           paced)
         # Runtime modifiers are internal cycles in the interpreter (+6 master
         # each), not bus accesses at the code-region rate.
         paced = re.sub(r"cpu->master_cycles\s*\+=\s*[^;]+;",

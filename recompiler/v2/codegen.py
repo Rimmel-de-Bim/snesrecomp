@@ -645,6 +645,21 @@ def _cached_segref_addr(seg: SegRef, name: str) -> tuple:
         prefix = [f"uint16 {name} = cpu_read16(cpu, 0x00, "
                   f"(uint16)({base} + {seg.offset:#06x}));"]
         return prefix, *_segref_addr_expr(seg, name)
+    if seg.kind == SegKind.DP_INDIRECT_LONG and seg.index is not None:
+        # [dp],Y: fetch the 24-bit pointer once into a local. The inline
+        # form embeds the pointer reads in both the bank and the word
+        # expression, and the C compiler cannot CSE calls with side
+        # effects — the guest pointer was read twice per access while the
+        # interpreter (and hardware) read it once. Besides the extra bus
+        # reads this made plan_block's bus-count check refuse the block,
+        # keeping it on the flat master charge.
+        ptr_addr = f"(uint16)(cpu->D + {seg.offset:#06x})"
+        prefix = [f"uint32 {name} = ((uint32)cpu_read8(cpu, 0x00, "
+                  f"(uint16)({ptr_addr} + 2)) << 16) | "
+                  f"(uint32)cpu_read16(cpu, 0x00, {ptr_addr});"]
+        idx_reg = "cpu->X" if seg.index == Reg.X else "cpu->Y"
+        eff24 = f"({name} + (uint32){idx_reg})"
+        return prefix, f"(uint8)(({eff24}) >> 16)", f"(uint16)({eff24})"
     return [], *_segref_addr_expr(seg)
 
 
