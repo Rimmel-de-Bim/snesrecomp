@@ -105,7 +105,9 @@ def test_dp_indirect_y_read_page_cross_dynamic_charge_emitted():
     assert "cpu->ram[" in line and "cpu->Y" in line, line
     assert "cpu_read" not in line, line
     assert "< 0x1FFFu" in line, line
-    assert "cpu->master_cycles += ((g_memsel && (cpu->PB & 0x80)) ? 6 : 8);" in line, line
+    # Whole-block pacing rewrites the modifier's master charge to the
+    # interpreter's internal rate via the origin-credit API.
+    assert "cpu_add_aot_master_cycles(cpu, 6);" in line, line
 
 
 def test_dp_indirect_y_store_has_no_page_cross_charge():

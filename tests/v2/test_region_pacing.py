@@ -13,13 +13,14 @@ from v2.emit_function import emit_function
 REPO = Path(__file__).resolve().parents[2]
 
 
-def _emit(code, name="Case", m=1, x=1, **options):
+def _emit(code, name="Case", m=1, x=1, *, instruction_blocks=True, region_paced=True, **options):
     old = get_rom_mapping()
     try:
         set_rom_mapping(ROM_MAP_LOROM)
         rom = make_lorom_bank0({0x8000: bytes.fromhex(code)})
         return emit_function(rom, 0, 0x8000, m, x, func_name=name,
-                             instruction_blocks=True, region_paced=True, **options)
+                             instruction_blocks=instruction_blocks,
+                             region_paced=region_paced, **options)
     finally:
         set_rom_mapping(old)
 
@@ -60,7 +61,7 @@ def _c_function(source, name):
 
 
 def run_region_cases(tmp_path, cases=None, *, extra_main="", extra_emitted="", check_read_counts=False,
-                     harness_transform=None):
+                     harness_transform=None, region_paced=True):
     import test_hle_func_seam as seam
     compiler = seam._compiler()
     if not compiler:
@@ -191,7 +192,10 @@ static int check(const char *name, RecompReturn (*fn)(CpuState *),
     exits = {(pc, m, x): (m, x) for pc in (0x008010, 0x008020) for m in (0, 1) for x in (0, 1)}
     emitted = "".join(f"RecompReturn bank_00_{pc:04X}_M{m}X{x}(CpuState *cpu);\n"
                       for pc in (0x8010, 0x8020) for m in (0, 1) for x in (0, 1))
-    emitted += "".join(_emit(code, name, m, x, callee_exit_mx=exits) for name, code, m, x, dp in cases)
+    emitted += "".join(_emit(code, name, m, x, callee_exit_mx=exits,
+                             instruction_blocks=region_paced,
+                             region_paced=region_paced)
+                       for name, code, m, x, dp in cases)
     for name, code, m, x, dp in (case for case in cases if case[0] in {"DirectCall", "LongCall"}):
         rom = make_lorom_bank0({0x8000: bytes.fromhex(code)})
         for m in (0, 1):
@@ -300,3 +304,53 @@ int cosim_apu_shared_clock(void) { return shared_on; }
 
 def test_executed_native_pacing_matches_interpreter_bus_costs(tmp_path):
     run_region_cases(tmp_path)
+
+
+_POINTER_BLOCK_CASES = [
+    ("PtrDpIdxY", "B1 00 A9 05 60", 1, 1, 0x100),          # LDA (dp),Y
+    ("PtrDpIdxYDpPenalty", "B1 00 A9 05 60", 1, 1, 0x101),  # same, D.l != 0
+    ("PtrDpIdxYStore", "91 00 A9 05 60", 1, 1, 0x100),     # STA (dp),Y
+    ("PtrDpIdxX", "A1 00 A9 05 60", 1, 1, 0x100),          # LDA (dp,X)
+    ("PtrDpInd", "B2 00 A9 05 60", 1, 1, 0x100),           # LDA (dp)
+    ("PtrLongInd", "A7 00 A9 05 60", 1, 1, 0x100),         # LDA [dp]
+    ("PtrStkIdxY", "F3 00 A9 05 60", 1, 1, 0x100),         # SBC (d,S),Y
+    ("PtrMixed", "B1 00 85 04 A9 05 60", 1, 1, 0x100),     # pointer + direct in one block
+]
+
+
+def test_block_pacing_pointer_modes_use_paced_accessors():
+    """Ordinary-AOT whole-block pacing rewrites pointer fetches and data
+    accesses to the paced accessors and leaves no flat master charge."""
+    source = _emit("B1 00 85 04 A9 05 60", "PtrPaced",
+                   instruction_blocks=False, region_paced=False)
+    assert "cpu->master_cycles +=" not in source
+    assert "cpu_read16_paced(cpu, 0x00, (uint16)(cpu->D + 0x0000))" in source
+    assert "cpu_read8_paced(cpu," in source
+    # D.l and (dp),Y page-cross modifiers are internal +6 in the interpreter.
+    assert "cpu_add_aot_master_cycles(cpu, 6);" in source
+
+
+def test_block_pacing_pointer_fallback_shapes_keep_flat_charge():
+    """[dp],Y duplicates the pointer fetch in the emitted bank/address
+    arguments and m=0 pointer data lowers to a conditional word split; both
+    fail the static bus-count check and must keep the flat charge."""
+    for code, m in (("B7 00 A9 05 60", 1), ("B1 00 A9 05 60", 0)):
+        source = _emit(code, "PtrFallback", m=m,
+                       instruction_blocks=False, region_paced=False)
+        assert "cpu->master_cycles +=" in source
+        assert "cpu_read16_paced" not in source
+
+
+def test_executed_block_pacing_pointer_modes_match_interpreter(tmp_path):
+    """Whole-block-paced pointer instructions must match interp816
+    bus-for-bus: cycles, master, registers, memory and open_bus."""
+    run_region_cases(tmp_path, cases=_POINTER_BLOCK_CASES, region_paced=False)
+
+
+def test_executed_block_pacing_pointer_page_cross_matches_interpreter(tmp_path):
+    """Same, with the (dp),Y page-cross penalty firing (pointer $78FF + Y)."""
+    def cross(source):
+        return source.replace("g_ram[0x0100] = 0x56; g_ram[0x0101] = 0x78;",
+                              "g_ram[0x0100] = 0xFF; g_ram[0x0101] = 0x78;")
+    run_region_cases(tmp_path, cases=_POINTER_BLOCK_CASES[:1], region_paced=False,
+                     harness_transform=cross)

@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from _helpers import make_lorom_bank0
+from _helpers import make_lorom_bank0, paced_runtime_snippet
 from test_hle_func_seam import _HARNESS, _compiler
 from v2.emit_function import emit_function
 
@@ -26,6 +26,9 @@ def test_indirect_indexed_execution_matches_interpreter(tmp_path):
         "return cpu->open_bus=g_ram[((uint32)bank<<16)|addr];")
     support = support.replace("(void)cpu; (void)bank; g_ram[addr] = v;",
         "g_ram[((uint32)bank<<16)|addr]=v; cpu->open_bus=v;")
+    # Whole-block pacing rewrites the paced pointer shapes to the paced
+    # accessors, so the harness must provide the paced runtime symbols.
+    support += paced_runtime_snippet(ROOT)
     emitted = ""
     calls = []
     for stack in (0, 1):

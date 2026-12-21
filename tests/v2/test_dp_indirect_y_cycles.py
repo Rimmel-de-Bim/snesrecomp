@@ -9,7 +9,7 @@ import os
 import subprocess
 
 import pytest
-from _helpers import make_lorom_bank0
+from _helpers import make_lorom_bank0, paced_runtime_snippet
 from snes65816 import ROM_MAP_LOROM, get_rom_mapping, set_rom_mapping
 from v2.emit_function import emit_function
 
@@ -40,6 +40,7 @@ def test_default_dp_indirect_y_cpu_cycles_match_interpreter(tmp_path):
     harness = seam._HARNESS.split('/* The C helpers.')[0]
     harness += r'''
 #include "snes/interp816.h"
+int snes_frame_counter;
 int interp816_opcode_hook(uint32_t pc) { (void)pc; return 0; }
 static uint8_t read_reference(void *memory, uint32_t address) {
   return cpu_read8(memory, (uint8)(address >> 16), (uint16)address);
@@ -81,6 +82,9 @@ static int check(const char *name, RecompReturn (*fn)(CpuState *),
   return 0;
 }
 '''
+    # Whole-block pacing rewrites (dp),Y blocks to the paced accessors, so
+    # the harness must provide the paced runtime symbols.
+    harness += paced_runtime_snippet(repo)
     main = ['int main(void) { int failures = 0;']
     for name, code, m, x, pointer, y in cases:
         data = ','.join(f'0x{value:02x}' for value in bytes.fromhex(code))
