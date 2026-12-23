@@ -1992,7 +1992,7 @@ def emit_function(rom: bytes, bank: int, start: int,
                                 )
                         block_terminated = True
                 elif isinstance(op, Return):
-                    for ln in emit_op(op, getattr(di_insn, 'addr', None)):
+                    for ln in emit_op(op, getattr(di_insn, 'addr', None), region_paced=region_paced):
                         lines.append(ln)
                     block_terminated = True
                 elif isinstance(op, IndirectGoto):
@@ -2181,13 +2181,13 @@ def emit_function(rom: bytes, bank: int, start: int,
                                 lines.append(ln)
                             block_terminated = True
                     else:
-                        for ln in emit_op(op, getattr(di_insn, 'addr', None)):
+                        for ln in emit_op(op, getattr(di_insn, 'addr', None), region_paced=region_paced):
                             lines.append(ln)
                         if op.terminal:
                             block_terminated = True
                 else:
                     # ReadReg, ALU, Read/Write, etc. — non-terminating.
-                    for ln in emit_op(op, getattr(di_insn, 'addr', None)):
+                    for ln in emit_op(op, getattr(di_insn, 'addr', None), region_paced=region_paced):
                         lines.append(ln)
         # NLR with no terminator IR (block IR was pure-PullReg, like
         # $01:A3CB's [PLA, PLA, fall-through]). The SKIP setter wasn't
@@ -2475,6 +2475,7 @@ def emit_function(rom: bytes, bank: int, start: int,
         # instruction boundary, so it is safe to unwind here and resume this
         # exact PC through the owning interpreter after host events run.
         if region_paced:
+            src.append(f'    aot_finish(cpu, {_transfer_target_expr(block_pc24, False)});')
             src.append('    cpu_aot_instruction_boundary(cpu);')
         src.append(
             f'    if (interp_bridge_lle_master_deadline_reached(cpu)) {{')
@@ -2535,6 +2536,7 @@ def emit_function(rom: bytes, bank: int, start: int,
             # Compiled from here on: reported as the interpreter reports each
             # instruction (the bridge's PC hook).
             src.append(f'    cpu_aot_insn_begin(cpu, 0x{block_pc24 & 0xFFFF:04X}u);')
+            src.append(f'    aot_start(cpu, 0x{block_pc24 & 0xFFFF:04X}u, {_insn.length}, {rom[rom_offset(bank, _insn.addr & 0xFFFF)]});')
         if _cyc_const:
             src.append(f'    cpu->cycles += {_cyc_const};')
             _spd_expr, _spd_const = _block_speed(bank, key.pc)

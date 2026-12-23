@@ -2443,7 +2443,7 @@ def _emit_call(op: Call) -> List[str]:
     return lines
 
 
-def _emit_return(op: Return) -> List[str]:
+def _emit_return(op: Return, *, region_paced=False) -> List[str]:
     """RTS / RTL / RTI emit. Reads + clears the function-LOCAL
     `_pending_skip` (set by an upstream NLR-pattern block on the same
     path) and returns its value. NORMAL paths get _pending_skip == 0
@@ -2543,6 +2543,7 @@ def _emit_return(op: Return) -> List[str]:
     lines.extend([
         "  uint32 _rpc = (uint32)((((_rpch << 8) | _rpcl) + 1) & 0xFFFFu);",
         "  uint32 _rpc24 = ((uint32)_rpb << 16) | _rpc;",
+        *(["  aot_finish(cpu, _rpc24);"] if region_paced else []),
         # task #7 RTS-decision trace (debug builds only). Records the exact
         # host-return-vs-dispatch-vs-miss classification at this RTS/RTL,
         # PC-range-filtered + tripwire-frozen in the recorder. Placed after
@@ -2838,7 +2839,7 @@ _DISPATCH = {
 }
 
 
-def emit_op(op: IROp, source_pc24: Optional[int] = None) -> List[str]:
+def emit_op(op: IROp, source_pc24: Optional[int] = None, *, region_paced=False) -> List[str]:
     """Lower a single IR op to one or more lines of C."""
     h = _DISPATCH.get(type(op))
     if h is None:
@@ -2847,7 +2848,8 @@ def emit_op(op: IROp, source_pc24: Optional[int] = None) -> List[str]:
     old_source_pc24 = _CURRENT_SOURCE_PC24
     _CURRENT_SOURCE_PC24 = (int(source_pc24) & 0xFFFFFF) if source_pc24 is not None else 0
     try:
-        return [ln for ln in h(op) if ln]
+        lines = h(op, region_paced=region_paced) if h is _emit_return else h(op)
+        return [ln for ln in lines if ln]
     finally:
         _CURRENT_SOURCE_PC24 = old_source_pc24
 

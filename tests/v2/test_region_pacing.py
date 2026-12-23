@@ -91,6 +91,13 @@ static uint64 credited_master;
 static void record_credit(CpuState *cpu, uint64 clocks) { (void)cpu; credited_master += clocks; }
 int cpu_interrupt_context_active(void) { return 0; }
 /* The per-instruction report of region-paced code (interp_bridge.c): no hook here. */
+void aot_start(CpuState *cpu, unsigned pc, unsigned length, unsigned opcode) {
+    (void)cpu; (void)pc; (void)length; (void)opcode;
+}
+void aot_finish(CpuState *cpu, unsigned next) { (void)cpu; (void)next; }
+void aot_data(unsigned bank, unsigned addr, unsigned size, int read) {
+    (void)bank; (void)addr; (void)size; (void)read;
+}
 void cpu_aot_insn_begin(const CpuState *cpu, uint32_t pc16) { (void)cpu; (void)pc16; }
 /* Compiled resume's bookkeeping in the tail helper: nothing resumes here. */
 static void aot_resume_note_handback(uint32 target, uint32 site) { (void)target; (void)site; }
@@ -222,6 +229,8 @@ int cosim_apu_shared_clock(void) { return shared_on; }
 '''
     credit_fixture += _c_function((REPO / "runner/src/snes/snes.h").read_text(encoding="utf-8"),
                                   "snes_set_cpu_read_clocked")
+    credit_fixture += "enum { kBridgeCycleMax = 24 }; typedef struct { unsigned end, speed, read; } BridgeCycle;\n"
+    credit_fixture += bridge[bridge.rindex("static struct {", 0, bridge.index("} paced;")):bridge.index("void aot_start(")]
     credit_fixture += timeline + _c_function(bridge, "bridge_aot_credit_master")
     credit_fixture += "\n#undef SNES_COSIM\n"
     main = ["int main(void) { int fails = 0;"]
@@ -300,3 +309,129 @@ int cosim_apu_shared_clock(void) { return shared_on; }
 
 def test_executed_native_pacing_matches_interpreter_bus_costs(tmp_path):
     run_region_cases(tmp_path)
+
+
+def test_paced_bus_events_follow_control_flow():
+    source = _emit("C2 30 A5 00 B0 FA AE 64 00 60")
+    assert "aot_start(cpu, 0x8000u, 2, 194);" in source
+    assert source.index("aot_finish(cpu,") < source.index("cpu_aot_instruction_boundary(cpu);")
+    assert source.index("uint32 _rpc24 =") < source.index("aot_finish(cpu, _rpc24);")
+
+
+def test_paced_bus_layout_and_stall_rejection(tmp_path):
+    import test_hle_func_seam as seam
+    compiler = seam._compiler()
+    if not compiler:
+        pytest.skip("C compiler unavailable")
+    bridge = (REPO / "runner/src/snes/interp_bridge.c").read_text(encoding="utf-8")
+    start = bridge.rindex("static struct {", 0, bridge.index("} paced;"))
+    end = bridge.index("    (void)cpu;", bridge.index("static void bridge_aot_credit_master("))
+    source = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+typedef uint64_t uint64;
+typedef struct { unsigned PB; uint64 master_cycles; } CpuState;
+enum { kBridgeCycleMax = 24 };
+typedef struct { unsigned end, speed, read; } BridgeCycle;
+static struct {
+    bool valid;
+    uint64 start;
+    unsigned n, next_pc;
+    BridgeCycle cycles[kBridgeCycleMax];
+} s_last_insn;
+static int g_snes = 1, syncs;
+static unsigned cpu_region_speed(unsigned addr) { return addr >= 0xc00000 || addr == 0x201 ? 6 : 8; }
+static void snes_refresh_charge(void) {}
+static void snes_sync_master_clock(int snes, uint64 clock) {
+    assert(s_last_insn.valid && clock == s_last_insn.start + s_last_insn.cycles[s_last_insn.n-1].end);
+    ++syncs;
+}
+""" + bridge[start:end] + r"""
+}
+static void charge(CpuState *cpu, unsigned clocks) {
+    cpu->master_cycles += clocks;
+    bridge_aot_credit_master(cpu, clocks);
+}
+int main(void) {
+    CpuState cpu = {0xc0, 100};
+    aot_start(&cpu, 0x8000, 3, 0x99);
+    charge(&cpu, 24);
+    aot_data(0x7f, 0x100, 2, false);
+    charge(&cpu, 16);
+    aot_finish(&cpu, 0xc08003);
+    assert(syncs == 1 && s_last_insn.n == 6 && s_last_insn.next_pc == 0xc08003);
+    for (unsigned i = 0; i < 6; ++i) {
+        assert(s_last_insn.cycles[i].read == (i < 3));
+        assert(s_last_insn.cycles[i].speed == (i < 4 ? 6 : 8));
+    }
+    aot_start(&cpu, 0x8003, 1, 0x60);
+    charge(&cpu, 24);
+    for (unsigned i = 0; i < 2; ++i) {
+        aot_data(0, 0x100 + i, 1, true);
+        charge(&cpu, 8);
+    }
+    aot_finish(&cpu, 0xc09000);
+    assert(syncs == 2 && s_last_insn.n == 6);
+    assert(s_last_insn.cycles[3].read && s_last_insn.cycles[4].end == 34);
+    assert(!s_last_insn.cycles[5].read && s_last_insn.cycles[5].end == 40);
+    aot_start(&cpu, 0x9000, 2, 0xc2);
+    charge(&cpu, 18);
+    cpu.master_cycles += 40;
+    aot_finish(&cpu, 0xc09002);
+    assert(syncs == 2 && !s_last_insn.valid);
+    aot_start(&cpu, 0x9002, 2, 0xc6);
+    charge(&cpu, 18);
+    charge(&cpu, 6);
+    aot_data(0, 0x101, 1, true);
+    charge(&cpu, 8);
+    aot_data(0, 0x101, 1, false);
+    charge(&cpu, 8);
+    aot_finish(&cpu, 0xc09004);
+    assert(syncs == 3 && s_last_insn.n == 6);
+    assert(s_last_insn.cycles[3].read && s_last_insn.cycles[3].end == 26);
+    assert(!s_last_insn.cycles[4].read && s_last_insn.cycles[4].end == 32);
+    assert(!s_last_insn.cycles[5].read && s_last_insn.cycles[5].end == 40);
+    /* Cross a speed boundary to distinguish word write order. */
+    const unsigned ops[] = {
+        0x06,0x0e,0x16,0x1e, 0x26,0x2e,0x36,0x3e, 0x46,0x4e,0x56,0x5e,
+        0x66,0x6e,0x76,0x7e, 0xc6,0xce,0xd6,0xde, 0xe6,0xee,0xf6,0xfe,
+        0x04,0x0c,0x14,0x1c
+    };
+    for (unsigned op = 0; op < 256; ++op) {
+        bool expected = false;
+        for (unsigned j = 0; j < sizeof ops / sizeof *ops; ++j)
+            expected |= ops[j] == op;
+        assert(paced_rmw(op) == expected);
+        if (!expected) continue;
+        for (unsigned width = 1; width <= 2; ++width) {
+            unsigned length = (op & 8) ? 3 : 2;
+            unsigned first = length + ((op & 0x12) == 0x12);
+            int before = syncs;
+            aot_start(&cpu, 0x9000, length, op);
+            charge(&cpu, (first + 1) * 6);
+            aot_data(0, 0x200, width, true);
+            charge(&cpu, width == 1 ? 8 : 14);
+            aot_data(0, 0x200, width, false);
+            charge(&cpu, width == 1 ? 8 : 14);
+            aot_finish(&cpu, 0xc09000 + length);
+            assert(syncs == before + 1 && s_last_insn.n == first + 2*width + 1);
+            BridgeCycle *data = s_last_insn.cycles + first;
+            assert(data[0].read && data[0].speed == 8);
+            assert(!data[width].read && data[width].speed == 6);
+            assert(!data[2*width].read && data[2*width].speed == 8);
+            if (width == 2) {
+                assert(data[1].read && data[1].speed == 6);
+                assert(!data[3].read && data[3].speed == 6);
+            }
+        }
+    }
+    return 0;
+}
+"""
+    c_file = tmp_path / "layout.c"
+    c_file.write_text(source)
+    exe = tmp_path / ("layout.exe" if os.name == "nt" else "layout")
+    subprocess.run([compiler, "-std=c11", str(c_file), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

@@ -918,7 +918,82 @@ static int      s_interp_bounce_owner_depth = 0;
  * Queue it beside interpreted instruction credit; elapsed bounce spans also
  * contain nested interpretation/refresh/DMA and cannot safely be re-credited.
  * The existing bridge rollback state already owns this pending accumulator. */
+
+static struct {
+    bool active;
+    unsigned n, end, paid, op;
+    uint64_t start;
+    BridgeCycle cycles[kBridgeCycleMax];
+} paced;
+
+static void record_step(unsigned speed, bool read) {
+    if (!paced.active) return;
+    if (paced.n >= kBridgeCycleMax) { paced.active = false; return; }
+    paced.end += speed;
+    paced.cycles[paced.n++] = (BridgeCycle){paced.end, speed, read};
+}
+
+void aot_start(CpuState *cpu, unsigned pc, unsigned length, unsigned opcode) {
+    paced.active = true;
+    paced.start = cpu->master_cycles;
+    paced.n = paced.end = paced.paid = 0;
+    paced.op = opcode;
+    for (unsigned i = 0; i < length; ++i)
+        record_step(cpu_region_speed((cpu->PB << 16) | ((pc+i)&65535)), true);
+}
+
+/* Memory shifts, rotates, INC, DEC, TSB and TRB. */
+static bool paced_rmw(unsigned op) {
+    unsigned mode = op & 0x1f;
+    return ((op < 0x80 || op >= 0xc0) &&
+            (mode == 6 || mode == 14 || mode == 22 || mode == 30)) ||
+           op == 0x04 || op == 0x0c || op == 0x14 || op == 0x1c;
+}
+
+void aot_data(unsigned bank, unsigned addr, unsigned size, int read) {
+    if (!paced.active) return;
+    bool rmw = paced_rmw(paced.op);
+    /* The emitter credits the modify idle with the fetch. Move it after
+     * the operand read, leaving address calculation penalties in place. */
+    if (rmw && read) {
+        if (!paced.n || paced.cycles[paced.n-1].read ||
+            paced.cycles[paced.n-1].speed != 6) {
+            paced.active = false;
+            return;
+        }
+        --paced.n;
+        paced.end -= 6;
+    }
+    for (unsigned i = 0; i < size; ++i) {
+        unsigned offset = rmw && !read ? size - 1 - i : i;
+        record_step(cpu_region_speed((bank << 16) | ((addr+offset)&65535)), read);
+    }
+    if (rmw && read) record_step(6, false);
+}
+
+void aot_finish(CpuState *cpu, unsigned next) {
+    if (!paced.active) return;
+    if (paced.op == 0x60) record_step(6, false);
+    paced.active = false;
+    if (!g_snes || !paced.n || paced.end != paced.paid ||
+        paced.start + paced.end != cpu->master_cycles) return;
+    s_last_insn.start = paced.start;
+    s_last_insn.n = paced.n;
+    s_last_insn.next_pc = next;
+    memcpy(s_last_insn.cycles, paced.cycles, paced.n * sizeof(BridgeCycle));
+    s_last_insn.valid = true;
+    snes_refresh_charge();
+    snes_sync_master_clock(g_snes, cpu->master_cycles);
+    s_last_insn.valid = false;
+}
+
 static void bridge_aot_credit_master(CpuState *cpu, uint64 clocks) {
+    if (paced.active) {
+        paced.paid += clocks;
+        unsigned target = paced.paid - (paced.op == 0x60 ? 6 : 0);
+        while (paced.active && paced.end < target) record_step(6, false);
+        if (paced.end != target) paced.active = false;
+    }
     (void)cpu;
     if (!s_interp_bridge_depth || !g_snes) return;
 #ifdef SNES_COSIM

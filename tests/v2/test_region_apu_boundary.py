@@ -84,6 +84,8 @@ void (*g_cpu_aot_instruction_boundary_hook)(CpuState *cpu);
 '''
     source += timeline
     source += _c_function(bridge, "bridge_apu_flush")
+    source += "enum { kBridgeCycleMax = 24 }; typedef struct { unsigned end, speed, read; } BridgeCycle;\n"
+    source += bridge[bridge.rindex("static struct {", 0, bridge.index("} paced;")):bridge.index("void aot_start(")]
     source += _c_function(bridge, "bridge_aot_credit_master")
     source += _c_function(bridge, "bridge_aot_instruction_boundary")
     source += _c_function(runtime, "cpu_add_aot_master_cycles")
